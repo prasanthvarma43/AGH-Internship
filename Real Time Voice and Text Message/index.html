@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice to Text</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;background:#fafafa;color:#222}
+  h1{font-size:1.4rem}
+  #controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0}
+  button{padding:10px 18px;border:0;border-radius:8px;font-size:1rem;cursor:pointer;background:#2563eb;color:#fff}
+  button.stop{background:#dc2626}
+  button.secondary{background:#e5e7eb;color:#222}
+  #dot{width:12px;height:12px;border-radius:50%;background:#bbb}
+  #dot.live{background:#16a34a}
+  #dot.speech{background:#dc2626;animation:pulse .6s infinite}
+  @keyframes pulse{50%{opacity:.35}}
+  #status{font-size:.9rem;color:#555}
+  .row{font-size:.85rem;color:#555;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+  select{padding:4px;max-width:60%}
+  #meterWrap{position:relative;height:10px;background:#e5e7eb;border-radius:5px;margin:8px 0 4px;overflow:hidden}
+  #meter{height:100%;width:0;background:#16a34a;transition:width .05s}
+  #thr{position:absolute;top:0;bottom:0;width:2px;background:#dc2626;left:0}
+  #dbg{font-size:.75rem;color:#888;margin-bottom:6px;font-family:monospace}
+  #err{color:#dc2626;font-size:.85rem;min-height:1.2em;margin-bottom:8px}
+  #out{min-height:240px;background:#fff;border:1px solid #ddd;border-radius:10px 10px 0 0;padding:16px;line-height:1.7;font-size:1.1rem}
+  #live{min-height:1.6em;background:#f3f4f6;border:1px solid #ddd;border-top:0;border-radius:0 0 10px 10px;padding:8px 16px;color:#888;font-style:italic;font-size:.95rem}
+  .pending{color:#aaa}
+</style>
+</head>
+<body>
+<h1>🎙️ Live Voice to Text (English)</h1>
+<div id="controls">
+  <button id="toggle">Start</button>
+  <button id="copy" class="secondary">Copy</button>
+  <button id="clear" class="secondary">Clear</button>
+  <span id="dot"></span><span id="status">Idle</span>
+</div>
+<div class="row">Microphone <select id="mic"></select></div>
+<div class="row">Accuracy
+  <select id="model">
+    <option value="whisper-large-v3-turbo">Fast (turbo)</option>
+    <option value="whisper-large-v3">Best accuracy (large-v3)</option>
+  </select>
+  <label><input type="checkbox" id="preview" checked> Instant draft preview</label>
+</div>
+<div id="meterWrap"><div id="meter"></div><div id="thr"></div></div>
+<div class="row">Sensitivity <input id="sens" type="range" min="0.5" max="3" step="0.1" value="1">
+  <span id="sensVal">1.0</span> <span>(higher = picks up quieter speech)</span></div>
+<div id="dbg"></div>
+<div id="err"></div>
+<div id="out"></div>
+<div id="live"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.29/dist/bundle.min.js"></script>
+<script>
+// ==VAD START==
+class Segmenter {
+  constructor(o = {}) {
+    Object.assign(this, {
+      preRollMs: 400,
+      tailMs: 250,
+      silenceMs: 600,
+      softMs: 2500,
+      softSilenceMs: 250,
+      maxMs: 8000,
+      minSpeechMs: 200,
+      startFrames: 2,
+      calibMs: 800,
+      sens: 1,
+    }, o);
+    this.reset();
+  }
+  reset() {
+    this.state = "calib"; this.nf = 0.004; this.sl = 0; this.calib = []; this.calibT = 0;
+    this.toIdle();
+  }
+  toIdle() {
+    if (this.state !== "calib") this.state = "idle";
+    this.pre = []; this.seg = []; this.voiceRun = 0;
+    this.voicedMs = 0; this.sinceVoiceMs = 0; this.segMs = 0;
+  }
+  get startT() { return Math.min(0.03, Math.max(0.006, this.nf * 3)) / this.sens; }
+  get endT() {
+    const base = Math.max(0.004, this.nf * 2);
+    const rel = this.state === "speech" ? this.sl * 0.15 : 0;
+    return Math.max(base, rel) / this.sens;
+  }
+
+  push(frame, rate, flag) {
+    const useFlag = flag !== undefined;
+    const ms = frame.length / rate * 1000;
+    let s = 0; for (let i = 0; i < frame.length; i++) s += frame[i] * frame[i];
+    const rms = Math.sqrt(s / frame.length);
+    this.level = rms;
+
+    if (this.state === "calib" && useFlag) this.state = "idle";
+    if (this.state === "calib") {
+      this.calib.push(rms); this.calibT += ms;
+      if (this.calibT >= this.calibMs) {
+        const sorted = this.calib.slice().sort((a, b) => a - b);
+        this.nf = Math.min(0.02, Math.max(0.002, sorted[Math.floor(sorted.length * 0.25)]));
+        this.state = "idle";
+      }
+      return null;
+    }
+
+    if (this.state === "idle") {
+      if (!useFlag && rms < this.startT) this.nf = Math.min(0.02, 0.98 * this.nf + 0.02 * rms);
+      this.pre.push(frame);
+      while (this.pre.length * ms > this.preRollMs) this.pre.shift();
+      const loud = useFlag ? flag : rms > this.startT;
+      this.voiceRun = loud ? this.voiceRun + 1 : 0;
+      if (this.voiceRun >= (useFlag ? 1 : this.startFrames)) {
+        this.state = "speech"; this.sl = rms;
+        this.seg = this.pre.slice(); this.pre = [];
+        this.segMs = this.seg.length * ms;
+        this.voicedMs = this.voiceRun * ms; this.sinceVoiceMs = 0; this.voiceRun = 0;
+      }
+      return null;
+    }
+
+    this.seg.push(frame); this.segMs += ms;
+    if (!useFlag && rms > this.startT) this.sl = 0.9 * this.sl + 0.1 * rms;
+    const voiced = useFlag ? flag : rms > this.endT;
+    if (voiced) { this.voicedMs += ms; this.sinceVoiceMs = 0; } else this.sinceVoiceMs += ms;
+
+    const done = this.sinceVoiceMs >= this.silenceMs
+      || (this.segMs >= this.softMs && this.sinceVoiceMs >= this.softSilenceMs)
+      || this.segMs >= this.maxMs;
+    if (done) {
+      const extra = Math.floor((this.sinceVoiceMs - this.tailMs) / ms);
+      if (extra > 0) this.seg.length -= Math.min(extra, this.seg.length - 1);
+      const ok = this.voicedMs >= this.minSpeechMs;
+      const frames = this.seg;
+      this.toIdle();
+      if (!ok) return null;
+      const out = new Float32Array(frames.reduce((n, f) => n + f.length, 0));
+      let o = 0; for (const f of frames) { out.set(f, o); o += f.length; }
+      return out;
+    }
+    return null;
+  }
+}
+
+function toWav16k(samples, rate) {
+  let peak = 0; for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+  const gain = peak > 0 && peak < 0.5 ? Math.min(6, 0.8 / peak) : 1;
+  const target = 16000, ratio = rate / target, n = Math.floor(samples.length / ratio);
+  const pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(Math.floor((i + 1) * ratio), samples.length);
+    let sum = 0; for (let j = a; j < b; j++) sum += samples[j];
+    const v = Math.max(-1, Math.min(1, gain * sum / Math.max(1, b - a)));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2), dv = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, target, true); dv.setUint32(28, target * 2, true);
+  dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, "data");
+  dv.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: "audio/wav" });
+}
+// ==VAD END==
+
+const $ = id => document.getElementById(id);
+const out = $("out"), live = $("live"), toggle = $("toggle"), dot = $("dot"), statusEl = $("status");
+const meter = $("meter"), thr = $("thr"), sensEl = $("sens"), sensVal = $("sensVal");
+const errEl = $("err"), dbg = $("dbg"), micSel = $("mic"), modelSel = $("model"), previewChk = $("preview");
+
+const WORKLET = `
+class P extends AudioWorkletProcessor {
+  constructor(){ super(); this.b = new Float32Array(1024); this.i = 0; }
+  process(inputs){
+    const ch = inputs[0][0]; if (!ch) return true;
+    for (let k = 0; k < ch.length; k++) {
+      this.b[this.i++] = ch[k];
+      if (this.i === 1024) { this.port.postMessage(this.b.slice()); this.i = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor("pcm", P);`;
+
+let stream, ctx, node, seg, running = false, frames = 0;
+
+let myvad = null, vadVoiced = false, vadProb = 0, vadFrames = 0, lastVad = 0;
+const posThr = () => Math.min(0.8, Math.max(0.15, 0.35 / parseFloat(sensEl.value)));
+const negThr = () => Math.max(0.1, posThr() - 0.15);
+const vadOn = () => myvad && vadFrames > 0 && performance.now() - lastVad < 600;
+
+async function startAudio() {
+  frames = 0;
+  const dev = micSel.value ? { deviceId: { exact: micSel.value } } : {};
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { ...dev, echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+  });
+  await listMics();
+  ctx = new AudioContext();
+  await ctx.resume();
+  const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+  await ctx.audioWorklet.addModule(url);
+  node = new AudioWorkletNode(ctx, "pcm");
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(mute).connect(ctx.destination);
+
+  seg = new Segmenter({ sens: parseFloat(sensEl.value) });
+  node.port.onmessage = e => {
+    frames++;
+    const on = vadOn();
+    const phrase = seg.push(e.data, ctx.sampleRate, on ? vadVoiced : undefined);
+    updateUI(on);
+    if (phrase) enqueue(toWav16k(phrase, ctx.sampleRate));
+  };
+  statusEl.textContent = "Starting...";
+  setTimeout(() => {
+    if (running && frames === 0)
+      errEl.textContent = "No audio is coming from the microphone. Pick another microphone above, or check Windows Settings > Privacy > Microphone.";
+  }, 2500);
+}
+
+function stopAudio() {
+  try { node.port.onmessage = null; node.disconnect(); } catch (e) {}
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try { ctx.close(); } catch (e) {}
+}
+
+async function startNeural() {
+  if (!window.vad || !window.ort) throw new Error("detector script did not load");
+  vadFrames = 0; vadVoiced = false;
+  myvad = await vad.MicVAD.new({
+    baseAssetPath: "https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.29/dist/",
+    onnxWASMBasePath: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/",
+    getStream: async () => stream.clone(),
+    onFrameProcessed: p => {
+      vadProb = p.isSpeech; vadFrames++; lastVad = performance.now();
+      if (vadProb > posThr()) vadVoiced = true;
+      else if (vadProb < negThr()) vadVoiced = false;
+    },
+    onSpeechEnd: () => {},
+  });
+  await myvad.start();
+}
+
+function stopNeural() {
+  if (!myvad) return;
+  try { myvad.destroy(); } catch (e) { try { myvad.pause(); } catch (e2) {} }
+  myvad = null;
+}
+
+async function listMics() {
+  const cur = stream && stream.getAudioTracks()[0] ? stream.getAudioTracks()[0].getSettings().deviceId : "";
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+  micSel.innerHTML = devs.map((d, i) =>
+    `<option value="${d.deviceId}" ${d.deviceId === cur ? "selected" : ""}>${d.label || "Microphone " + (i + 1)}</option>`).join("");
+}
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+function startPreview() {
+  if (!SR || !previewChk.checked || rec) return;
+  rec = new SR(); rec.lang = "en-US"; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    const r = e.results[e.results.length - 1];
+    live.textContent = r.isFinal ? "" : r[0].transcript;
+  };
+  rec.onend = () => { if (running && rec && previewChk.checked) { try { rec.start(); } catch (e) {} } };
+  rec.onerror = e => { if (e.error === "not-allowed" || e.error === "service-not-allowed") stopPreview(); };
+  try { rec.start(); } catch (e) { rec = null; }
+}
+function stopPreview() {
+  if (rec) { const r = rec; rec = null; try { r.stop(); } catch (e) {} }
+  live.textContent = "";
+}
+previewChk.onchange = () => previewChk.checked ? (running && startPreview()) : stopPreview();
+
+function updateUI(on) {
+  if (on) {
+    meter.style.width = Math.round(vadProb * 100) + "%";
+    thr.style.left = (posThr() * 100) + "%";
+    dbg.textContent = `smart detector | speech probability ${vadProb.toFixed(2)} | needs > ${posThr().toFixed(2)} | ${seg.state}`;
+  } else {
+    meter.style.width = Math.min(100, (seg.level || 0) / 0.1 * 100) + "%";
+    thr.style.left = Math.min(100, seg.startT / 0.1 * 100) + "%";
+    dbg.textContent = `basic detector | level ${(seg.level || 0).toFixed(4)} | trigger ${seg.startT.toFixed(4)} | ${seg.state}`;
+  }
+  if (seg.state === "calib") { dot.className = ""; statusEl.textContent = "Calibrating... stay quiet for a second"; }
+  else if (seg.state === "speech") { dot.className = "speech"; statusEl.textContent = "Hearing speech..."; }
+  else { dot.className = "live"; statusEl.textContent = "Listening..."; }
+}
+
+const queue = []; let busy = false, transcript = "";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function enqueue(blob) {
+  const span = document.createElement("span");
+  span.className = "pending"; span.textContent = "… ";
+  out.appendChild(span);
+  queue.push({ blob, span }); pump();
+}
+async function pump() {
+  if (busy) return; busy = true;
+  while (queue.length) { const { blob, span } = queue.shift(); await transcribe(blob, span); }
+  busy = false;
+}
+async function transcribe(blob, span) {
+  let lastErr = "";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const fd = new FormData();
+      fd.append("audio", blob, "chunk.wav");
+      fd.append("model", modelSel.value);
+      fd.append("prompt", transcript.slice(-200));
+      const r = await fetch("/transcribe", { method: "POST", body: fd });
+      const j = await r.json();
+      if (r.status === 429) { lastErr = "Groq rate limit"; errEl.textContent = "Rate limit - retrying..."; await sleep(3000 * (attempt + 1)); continue; }
+      if (!r.ok) throw new Error(j.error || r.status);
+      errEl.textContent = "";
+      if (j.text) { span.className = ""; span.textContent = j.text + " "; transcript += j.text + " "; live.textContent = ""; }
+      else span.remove();
+      return;
+    } catch (e) { lastErr = e.message; await sleep(1000); }
+  }
+  span.className = ""; span.textContent = "[error] "; errEl.textContent = "Error: " + lastErr;
+}
+
+async function start() {
+  errEl.textContent = "";
+  await startAudio();
+  running = true;
+  toggle.textContent = "Stop"; toggle.classList.add("stop");
+  startPreview();
+  startNeural().catch(e => {
+    console.warn(e); stopNeural();
+    errEl.textContent = "Smart detector could not start (" + (e.message || e) + "). Using the basic detector.";
+  });
+}
+function stop() {
+  running = false;
+  stopPreview(); stopNeural(); stopAudio();
+  toggle.textContent = "Start"; toggle.classList.remove("stop");
+  dot.className = ""; statusEl.textContent = "Idle"; meter.style.width = "0"; dbg.textContent = "";
+}
+
+sensEl.oninput = () => {
+  sensVal.textContent = parseFloat(sensEl.value).toFixed(1);
+  if (seg) seg.sens = parseFloat(sensEl.value);
+};
+micSel.onchange = async () => { if (running) { stop(); await start().catch(e => alert("Mic error: " + e.message)); } };
+toggle.onclick = () => running ? stop() : start().catch(e => alert("Mic error: " + e.message));
+$("clear").onclick = () => { out.innerHTML = ""; live.textContent = ""; errEl.textContent = ""; transcript = ""; };
+$("copy").onclick = () => navigator.clipboard.writeText(out.innerText);
+</script>
+</body>
+</html>
