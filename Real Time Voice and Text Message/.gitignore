@@ -1,0 +1,20 @@
+
+# Python environment
+venv/
+__pycache__/
+*.pyc
+
+# Secret configuration
+.env
+.env.*
+!.env.example
+
+# Recordings and uploaded audio
+uploads/
+recordings/
+*.wav
+*.mp3
+*.webm
+
+# Downloaded AI models
+models/
